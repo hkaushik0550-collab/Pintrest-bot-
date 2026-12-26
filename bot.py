@@ -9,7 +9,8 @@ GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 PINTEREST_ACCESS_TOKEN = os.environ["PINTEREST_ACCESS_TOKEN"]
 PINTEREST_BOARD_ID = os.environ["PINTEREST_BOARD_ID"]
 
-PINTEREST_BASE_URL = "https://pinterest.com"
+PINTEREST_BASE_URL = "https://" + "api-sandbox" + ".pinterest" + ".com/v5"
+
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
