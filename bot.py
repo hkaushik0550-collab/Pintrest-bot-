@@ -1,290 +1,365 @@
 
-import os
-import json
-import re
 import logging
-from datetime import datetime, timezone
+from datetime import date
 from pathlib import Path
 
-from google import genai
-from google.genai import types
+from config.settings import settings
 
-# ==========================================
-# CRAZY FINDS AI — MAIN CONTENT GENERATOR
-# ==========================================
-
-BASE_DIR = Path(__file__).resolve().parent
-OUTPUT_DIR = BASE_DIR / "storage" / "generated_pins"
-
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-
-TEXT_MODEL = os.getenv("GEMINI_TEXT_MODEL", "gemini-2.5-flash")
-IMAGE_MODEL = os.getenv(
-    "GEMINI_IMAGE_MODEL",
-    "gemini-3.1-flash-lite-image"
+from modules.content_generator import generate_pin_content
+from modules.image_generator import (
+    generate_pin_image,
+    save_generated_image,
+)
+from modules.image_quality import check_image_quality
+from modules.duplicate_checker import (
+    is_duplicate,
+    save_duplicate_record,
+)
+from modules.scheduler import (
+    generate_daily_schedule,
+    save_schedule,
+)
+from modules.archive_manager import (
+    create_archive_record,
+    save_archive_record,
+)
+from modules.logger import setup_logger
+from modules.trend_research import (
+    research_all_categories,
+    save_research,
+)
+from modules.idea_generator import generate_ideas
+from modules.analytics import (
+    create_analytics_record,
+    save_analytics_record,
 )
 
-DAILY_PIN_COUNT = 5
 
-CATEGORIES = [
-    "home decor",
-    "smart gadgets",
-    "kitchen finds",
-    "lifestyle products",
-    "unusual and interesting finds"
-]
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s"
-)
-
-logger = logging.getLogger("CrazyFindsAI")
+logger = setup_logger("CrazyFindsAI")
 
 
-def get_client():
-    """Create Gemini client only when content generation is requested."""
+def get_project_paths():
+    """Return all project storage directories."""
 
-    if not GEMINI_API_KEY:
-        raise RuntimeError(
-            "GEMINI_API_KEY is missing. "
-            "Add it to your environment or GitHub Secrets."
+    root = settings.storage_dir
+
+    return {
+        "root": root,
+        "images": root / "generated_pins",
+        "archive": root / "archive",
+        "ideas": root / "ideas",
+        "scheduled": root / "scheduled",
+        "analytics": root / "analytics",
+        "duplicates": root / "duplicates",
+    }
+
+
+def research_content():
+    """Research trends and generate original content ideas."""
+
+    logger.info("Starting trend research.")
+
+    try:
+        research_items = research_all_categories()
+
+        save_research(research_items)
+
+        logger.info(
+            "Collected %s research items.",
+            len(research_items),
         )
 
-    return genai.Client(api_key=GEMINI_API_KEY)
+    except Exception:
+        logger.exception("Trend research failed.")
+        research_items = []
 
+    try:
+        ideas = generate_ideas(research_items)
 
-def clean_json(text):
-    """Remove optional Markdown JSON fences."""
-
-    text = text.strip()
-    text = re.sub(r"^```(?:json)?\s*", "", text)
-    text = re.sub(r"\s*```$", "", text)
-
-    return text
-
-
-def generate_pin_content(client, category):
-    """Generate Pinterest-ready content for one category."""
-
-    prompt = f"""
-You are the creative content engine for Crazy Finds AI,
-a brand discovering interesting products and visual ideas.
-
-Create ONE original Pinterest Pin idea.
-
-Category: {category}
-
-Requirements:
-- Discover an interesting and believable product concept.
-- Do not invent product specifications or factual claims.
-- Make the idea visually attractive and useful.
-- Use natural, engaging English.
-- Avoid misleading clickbait.
-- Do not include affiliate links.
-- Do not include fake discounts, prices or ratings.
-- Create a detailed photorealistic image prompt.
-- Image must contain no text, logos or watermarks.
-
-Return ONLY valid JSON with these keys:
-
-{{
-  "category": "Category name",
-  "idea": "Short description of the idea",
-  "title": "Pinterest title, maximum 100 characters",
-  "description": "Engaging description, maximum 500 characters",
-  "keywords": ["keyword1", "keyword2", "keyword3"],
-  "alt_text": "Accessible image description",
-  "image_prompt": "Detailed photorealistic vertical image prompt"
-}}
-"""
-
-    response = client.models.generate_content(
-        model=TEXT_MODEL,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json"
+        logger.info(
+            "Generated %s original ideas.",
+            len(ideas),
         )
-    )
 
-    if not response.text:
-        raise RuntimeError("Gemini returned empty content.")
+    except Exception:
+        logger.exception("Idea generation failed.")
+        ideas = []
 
-    data = json.loads(clean_json(response.text))
-
-    required = [
-        "category",
-        "idea",
-        "title",
-        "description",
-        "keywords",
-        "alt_text",
-        "image_prompt"
-    ]
-
-    for key in required:
-        if key not in data:
-            raise ValueError(f"Missing generated field: {key}")
-
-    data["title"] = str(data["title"])[:100]
-    data["description"] = str(data["description"])[:500]
-    data["alt_text"] = str(data["alt_text"])[:500]
-
-    if not isinstance(data["keywords"], list):
-        raise ValueError("Keywords must be a list.")
-
-    data["keywords"] = [
-        str(word)[:60]
-        for word in data["keywords"][:15]
-    ]
-
-    return data
+    return ideas
 
 
-def generate_pin_image(client, image_prompt):
-    """Generate an original vertical Pinterest image."""
+def find_idea(ideas, category, used_ideas):
+    """Find an unused idea matching the selected category."""
 
-    response = client.models.generate_content(
-        model=IMAGE_MODEL,
-        contents=(
-            image_prompt
-            + "\nCreate a high-quality photorealistic vertical "
-              "Pinterest image in a 2:3 aspect ratio."
-        ),
-        config=types.GenerateContentConfig(
-            response_modalities=["IMAGE"],
-            image_config=types.ImageConfig(
-                aspect_ratio="2:3"
-            )
+    for idea in ideas:
+        if (
+            idea.get("category") == category
+            and idea.get("idea_title") not in used_ideas
+        ):
+            return idea
+
+    return None
+
+
+def generate_one_pin(
+    category,
+    idea,
+    paths,
+):
+    """Generate, validate and archive one Pinterest Pin."""
+
+    logger.info("Generating Pin for category: %s", category)
+
+    content = generate_pin_content(category)
+
+    # Add original idea context to the image prompt.
+    if idea:
+        visual_context = (
+            f"\nOriginal content idea: {idea['idea_title']}"
+            f"\nConcept: {idea['concept']}"
+            f"\nVisual direction: {idea.get('visual_direction', '')}"
         )
-    )
 
-    for part in response.parts:
-        if part.inline_data and part.inline_data.data:
-            image_bytes = part.inline_data.data
-            mime_type = (
-                part.inline_data.mime_type or "image/png"
-            )
-
-            extensions = {
-                "image/png": ".png",
-                "image/jpeg": ".jpg",
-                "image/webp": ".webp"
-            }
-
-            extension = extensions.get(mime_type)
-
-            if not extension:
-                raise ValueError(
-                    f"Unsupported image format: {mime_type}"
-                )
-
-            return image_bytes, mime_type, extension
-
-    raise RuntimeError("Gemini did not return an image.")
-
-
-def save_pin(pin_data, image_bytes, extension, mime_type):
-    """Save generated image and its metadata."""
-
-    now = datetime.now(timezone.utc)
-
-    day_folder = OUTPUT_DIR / now.strftime("%Y-%m-%d")
-    day_folder.mkdir(parents=True, exist_ok=True)
-
-    safe_title = re.sub(
-        r"[^a-zA-Z0-9]+",
-        "-",
-        pin_data["title"].lower()
-    ).strip("-")[:45]
-
-    filename = f"{safe_title or 'pin'}_{now.strftime('%H%M%S%f')}"
-
-    image_path = day_folder / f"{filename}{extension}"
-    json_path = day_folder / f"{filename}.json"
-
-    image_path.write_bytes(image_bytes)
-
-    pin_data["image_file"] = image_path.name
-    pin_data["image_mime_type"] = mime_type
-    pin_data["created_at"] = now.isoformat()
-    pin_data["publishing_status"] = "saved_not_published"
-
-    json_path.write_text(
-        json.dumps(pin_data, indent=2, ensure_ascii=False),
-        encoding="utf-8"
-    )
-
-    return image_path, json_path
-
-
-def generate_one_pin(client, category):
-    """Generate and archive one complete Pin."""
-
-    logger.info("Generating category: %s", category)
-
-    content = generate_pin_content(client, category)
+        content["image_prompt"] += visual_context
 
     image_bytes, mime_type, extension = generate_pin_image(
-        client,
         content["image_prompt"]
     )
 
-    image_path, json_path = save_pin(
-        content,
+    image_path = save_generated_image(
         image_bytes,
+        content["title"],
         extension,
-        mime_type
     )
 
-    logger.info("Saved image: %s", image_path)
-    logger.info("Saved metadata: %s", json_path)
+    # Validate generated image.
+    quality = check_image_quality(image_path)
 
-    return content
-
-
-def main():
-    logger.info("Starting Crazy Finds AI.")
-
-    client = get_client()
-
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-    successful = 0
-    failed = 0
-
-    for index, category in enumerate(CATEGORIES[:DAILY_PIN_COUNT], start=1):
-
-        logger.info(
-            "Processing Pin %s of %s",
-            index,
-            DAILY_PIN_COUNT
+    if not quality["valid"]:
+        logger.warning(
+            "Image failed quality checks: %s",
+            quality["errors"],
         )
 
-        try:
-            content = generate_one_pin(client, category)
+        status = "rejected_quality"
 
-            successful += 1
+    else:
+        # Check exact image duplicates.
+        duplicate = is_duplicate(
+            image_path,
+            paths["images"],
+        )
 
-            logger.info("Generated: %s", content["title"])
+        if duplicate:
+            logger.warning(
+                "Duplicate image detected: %s",
+                content["title"],
+            )
+            status = "duplicate_not_scheduled"
 
-        except Exception:
-            failed += 1
-            logger.exception(
-                "Pin generation failed for category: %s",
-                category
+        else:
+            status = "saved_not_published"
+
+            save_duplicate_record(
+                image_path,
+                paths["duplicates"] / "image_hashes.json",
             )
 
-            continue
+    # Save the content and image details even if validation fails.
+    archive_record = create_archive_record(
+        content,
+        image_path,
+    )
 
-    logger.info("================================")
-    logger.info("CRAZY FINDS AI RUN COMPLETED")
-    logger.info("Successful Pins: %s", successful)
-    logger.info("Failed Pins: %s", failed)
-    logger.info("Pinterest publishing: DISABLED")
-    logger.info("Affiliate module: INACTIVE")
-    logger.info("================================")
+    archive_record["publishing_status"] = status
+    archive_record["image_mime_type"] = mime_type
+    archive_record["image_quality"] = quality
+
+    archive_path = save_archive_record(
+        archive_record,
+        paths["archive"],
+    )
+
+    # Record analytics.
+    analytics_record = create_analytics_record(
+        title=content["title"],
+        category=category,
+        status=status,
+    )
+
+    save_analytics_record(
+        analytics_record,
+        paths["analytics"],
+    )
+
+    logger.info(
+        "Pin archived: %s",
+        archive_path.name,
+    )
+
+    return {
+        "title": content["title"],
+        "category": category,
+        "image_path": str(image_path),
+        "archive_path": str(archive_path),
+        "status": status,
+        "quality": quality,
+    }
+
+
+def run_daily_generation():
+    """Run the complete daily Pin generation workflow."""
+
+    paths = get_project_paths()
+
+    for directory in paths.values():
+        directory.mkdir(parents=True, exist_ok=True)
+
+    categories = list(settings.categories)
+
+    if not categories:
+        raise RuntimeError(
+            "No content categories are configured."
+        )
+
+    pin_count = int(
+        getattr(settings, "daily_pin_count", 5)
+    )
+
+    if pin_count < 1:
+        raise ValueError(
+            "Daily Pin count must be at least one."
+        )
+
+    logger.info("=" * 50)
+    logger.info("CRAZY FINDS AI - DAILY GENERATION")
+    logger.info("Target Pins: %s", pin_count)
+    logger.info("=" * 50)
+
+    ideas = research_content()
+
+    used_ideas = set()
+    successful_pins = []
+    failed_pins = []
+
+    # Generate Pins across configured categories.
+    for index in range(pin_count):
+
+        category = categories[index % len(categories)]
+
+        idea = find_idea(
+            ideas,
+            category,
+            used_ideas,
+        )
+
+        if idea:
+            used_ideas.add(idea["idea_title"])
+
+        try:
+            result = generate_one_pin(
+                category,
+                idea,
+                paths,
+            )
+
+            if result["status"] == "saved_not_published":
+                successful_pins.append(result)
+
+            else:
+                logger.warning(
+                    "Pin was archived but not scheduled: %s",
+                    result["title"],
+                )
+
+        except Exception as exc:
+            logger.exception(
+                "Pin generation failed for slot %s.",
+                index + 1,
+            )
+
+            failed_pins.append({
+                "pin_number": index + 1,
+                "category": category,
+                "error": str(exc),
+            })
+
+    # Schedule only valid, unique Pins.
+    if successful_pins:
+
+        today = date.today()
+
+        schedule = generate_daily_schedule(
+            pin_count=len(successful_pins),
+            schedule_date=today,
+        )
+
+        for item, pin in zip(schedule, successful_pins):
+            item["title"] = pin["title"]
+            item["category"] = pin["category"]
+            item["image_path"] = pin["image_path"]
+            item["status"] = "pending"
+
+        schedule_path = paths["scheduled"] / (
+            f"schedule_{today.isoformat()}.json"
+        )
+
+        save_schedule(
+            schedule,
+            schedule_path,
+        )
+
+        logger.info(
+            "Saved schedule: %s",
+            schedule_path,
+        )
+
+    else:
+        schedule = []
+
+        logger.warning(
+            "No valid unique Pins available for scheduling."
+        )
+
+    summary = {
+        "date": date.today().isoformat(),
+        "target_pins": pin_count,
+        "generated_and_archived": (
+            len(successful_pins)
+            + sum(
+                1 for pin in failed_pins
+                if pin.get("error")
+            )
+        ),
+        "scheduled_pins": len(schedule),
+        "failed_pins": len(failed_pins),
+        "successful_pins": successful_pins,
+        "failures": failed_pins,
+    }
+
+    logger.info("=" * 50)
+    logger.info("DAILY GENERATION FINISHED")
+    logger.info("Scheduled Pins: %s", len(schedule))
+    logger.info("Failed slots: %s", len(failed_pins))
+    logger.info("=" * 50)
+
+    return summary
 
 
 if __name__ == "__main__":
-    main()
+
+    try:
+        result = run_daily_generation()
+
+        print("\nCRAZY FINDS AI SUMMARY")
+        print("----------------------")
+        print("Target:", result["target_pins"])
+        print("Scheduled:", result["scheduled_pins"])
+        print("Failed:", result["failed_pins"])
+
+    except Exception:
+        logger.exception(
+            "Daily generation workflow failed."
+        )
+        raise
+        
