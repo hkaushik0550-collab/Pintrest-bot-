@@ -1,92 +1,290 @@
+
 import os
 import json
-import base64
-import urllib.parse
-import requests
+import re
+import logging
+from datetime import datetime, timezone
+from pathlib import Path
+
 from google import genai
 from google.genai import types
 
-GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
-PINTEREST_ACCESS_TOKEN = os.environ["PINTEREST_ACCESS_TOKEN"]
-PINTEREST_BOARD_ID = os.environ["PINTEREST_BOARD_ID"]
-AMAZON_TAG = os.environ.get("AMAZON_TAG", "")
+# ==========================================
+# CRAZY FINDS AI — MAIN CONTENT GENERATOR
+# ==========================================
 
-PINTEREST_BASE_URL = "https://" + "api-sandbox" + ".pinterest" + ".com/v5"
+BASE_DIR = Path(__file__).resolve().parent
+OUTPUT_DIR = BASE_DIR / "storage" / "generated_pins"
 
-client = genai.Client(api_key=GEMINI_API_KEY)
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
-def generate_pin_content():
-    prompt = """
-    Create one engaging Pinterest pin idea for a home decor brand called DECOR.
-    Focus on a viral, aesthetic home decor product find.
-    Return ONLY valid JSON with these exact keys:
-    {
-      "title": "Catchy Pinterest title (max 90 chars)",
-      "description": "Helpful, keyword-rich Pinterest description ending with #ad #homedecor #amazonfinds (max 450 chars)",
-      "alt_text": "Brief visual description of the image for accessibility (max 200 chars)",
-      "search_query": "2 to 4 word Amazon search keyword for this exact decor item",
-      "image_prompt": "Detailed photorealistic interior design photo for Pinterest, no text overlays"
-    }
-    """
+TEXT_MODEL = os.getenv("GEMINI_TEXT_MODEL", "gemini-2.5-flash")
+IMAGE_MODEL = os.getenv(
+    "GEMINI_IMAGE_MODEL",
+    "gemini-3.1-flash-lite-image"
+)
+
+DAILY_PIN_COUNT = 5
+
+CATEGORIES = [
+    "home decor",
+    "smart gadgets",
+    "kitchen finds",
+    "lifestyle products",
+    "unusual and interesting finds"
+]
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s"
+)
+
+logger = logging.getLogger("CrazyFindsAI")
+
+
+def get_client():
+    """Create Gemini client only when content generation is requested."""
+
+    if not GEMINI_API_KEY:
+        raise RuntimeError(
+            "GEMINI_API_KEY is missing. "
+            "Add it to your environment or GitHub Secrets."
+        )
+
+    return genai.Client(api_key=GEMINI_API_KEY)
+
+
+def clean_json(text):
+    """Remove optional Markdown JSON fences."""
+
+    text = text.strip()
+    text = re.sub(r"^```(?:json)?\s*", "", text)
+    text = re.sub(r"\s*```$", "", text)
+
+    return text
+
+
+def generate_pin_content(client, category):
+    """Generate Pinterest-ready content for one category."""
+
+    prompt = f"""
+You are the creative content engine for Crazy Finds AI,
+a brand discovering interesting products and visual ideas.
+
+Create ONE original Pinterest Pin idea.
+
+Category: {category}
+
+Requirements:
+- Discover an interesting and believable product concept.
+- Do not invent product specifications or factual claims.
+- Make the idea visually attractive and useful.
+- Use natural, engaging English.
+- Avoid misleading clickbait.
+- Do not include affiliate links.
+- Do not include fake discounts, prices or ratings.
+- Create a detailed photorealistic image prompt.
+- Image must contain no text, logos or watermarks.
+
+Return ONLY valid JSON with these keys:
+
+{{
+  "category": "Category name",
+  "idea": "Short description of the idea",
+  "title": "Pinterest title, maximum 100 characters",
+  "description": "Engaging description, maximum 500 characters",
+  "keywords": ["keyword1", "keyword2", "keyword3"],
+  "alt_text": "Accessible image description",
+  "image_prompt": "Detailed photorealistic vertical image prompt"
+}}
+"""
+
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model=TEXT_MODEL,
         contents=prompt,
-        config=types.GenerateContentConfig(response_mime_type="application/json")
-    )
-    return json.loads(response.text)
-
-def build_amazon_affiliate_link(search_query):
-    encoded_query = urllib.parse.quote_plus(search_query)
-    base = "https://" + "www.amazon" + ".in/s"
-    if AMAZON_TAG:
-        return f"{base}?k={encoded_query}&tag={AMAZON_TAG}"
-    return f"{base}?k={encoded_query}"
-
-def generate_pin_image(image_prompt):
-    response = client.models.generate_content(
-        model="gemini-3.1-flash-lite-image",
-        contents=image_prompt,
         config=types.GenerateContentConfig(
-            response_modalities=["IMAGE"],
-            image_config=types.ImageConfig(aspect_ratio="2:3")
+            response_mime_type="application/json"
         )
     )
-    for part in response.parts:
-        if part.inline_data:
-            return base64.b64encode(part.inline_data.data).decode("utf-8")
-    raise RuntimeError("No image returned by Gemini.")
 
-def create_pinterest_pin(pin_data, image_b64, affiliate_link):
-    headers = {
-        "Authorization": f"Bearer {PINTEREST_ACCESS_TOKEN}",
-        "Content-Type": "application/json"
-    }
-    payload = {
-        "board_id": PINTEREST_BOARD_ID,
-        "title": pin_data["title"][:100],
-        "description": pin_data["description"][:500],
-        "alt_text": pin_data["alt_text"][:500],
-        "link": affiliate_link,
-        "media_source": {
-            "source_type": "image_base64",
-            "content_type": "image/jpeg",
-            "data": image_b64
-        }
-    }
-    res = requests.post(f"{PINTEREST_BASE_URL}/pins", headers=headers, json=payload)
-    res.raise_for_status()
-    return res.json()
+    if not response.text:
+        raise RuntimeError("Gemini returned empty content.")
+
+    data = json.loads(clean_json(response.text))
+
+    required = [
+        "category",
+        "idea",
+        "title",
+        "description",
+        "keywords",
+        "alt_text",
+        "image_prompt"
+    ]
+
+    for key in required:
+        if key not in data:
+            raise ValueError(f"Missing generated field: {key}")
+
+    data["title"] = str(data["title"])[:100]
+    data["description"] = str(data["description"])[:500]
+    data["alt_text"] = str(data["alt_text"])[:500]
+
+    if not isinstance(data["keywords"], list):
+        raise ValueError("Keywords must be a list.")
+
+    data["keywords"] = [
+        str(word)[:60]
+        for word in data["keywords"][:15]
+    ]
+
+    return data
+
+
+def generate_pin_image(client, image_prompt):
+    """Generate an original vertical Pinterest image."""
+
+    response = client.models.generate_content(
+        model=IMAGE_MODEL,
+        contents=(
+            image_prompt
+            + "\nCreate a high-quality photorealistic vertical "
+              "Pinterest image in a 2:3 aspect ratio."
+        ),
+        config=types.GenerateContentConfig(
+            response_modalities=["IMAGE"],
+            image_config=types.ImageConfig(
+                aspect_ratio="2:3"
+            )
+        )
+    )
+
+    for part in response.parts:
+        if part.inline_data and part.inline_data.data:
+            image_bytes = part.inline_data.data
+            mime_type = (
+                part.inline_data.mime_type or "image/png"
+            )
+
+            extensions = {
+                "image/png": ".png",
+                "image/jpeg": ".jpg",
+                "image/webp": ".webp"
+            }
+
+            extension = extensions.get(mime_type)
+
+            if not extension:
+                raise ValueError(
+                    f"Unsupported image format: {mime_type}"
+                )
+
+            return image_bytes, mime_type, extension
+
+    raise RuntimeError("Gemini did not return an image.")
+
+
+def save_pin(pin_data, image_bytes, extension, mime_type):
+    """Save generated image and its metadata."""
+
+    now = datetime.now(timezone.utc)
+
+    day_folder = OUTPUT_DIR / now.strftime("%Y-%m-%d")
+    day_folder.mkdir(parents=True, exist_ok=True)
+
+    safe_title = re.sub(
+        r"[^a-zA-Z0-9]+",
+        "-",
+        pin_data["title"].lower()
+    ).strip("-")[:45]
+
+    filename = f"{safe_title or 'pin'}_{now.strftime('%H%M%S%f')}"
+
+    image_path = day_folder / f"{filename}{extension}"
+    json_path = day_folder / f"{filename}.json"
+
+    image_path.write_bytes(image_bytes)
+
+    pin_data["image_file"] = image_path.name
+    pin_data["image_mime_type"] = mime_type
+    pin_data["created_at"] = now.isoformat()
+    pin_data["publishing_status"] = "saved_not_published"
+
+    json_path.write_text(
+        json.dumps(pin_data, indent=2, ensure_ascii=False),
+        encoding="utf-8"
+    )
+
+    return image_path, json_path
+
+
+def generate_one_pin(client, category):
+    """Generate and archive one complete Pin."""
+
+    logger.info("Generating category: %s", category)
+
+    content = generate_pin_content(client, category)
+
+    image_bytes, mime_type, extension = generate_pin_image(
+        client,
+        content["image_prompt"]
+    )
+
+    image_path, json_path = save_pin(
+        content,
+        image_bytes,
+        extension,
+        mime_type
+    )
+
+    logger.info("Saved image: %s", image_path)
+    logger.info("Saved metadata: %s", json_path)
+
+    return content
+
+
+def main():
+    logger.info("Starting Crazy Finds AI.")
+
+    client = get_client()
+
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    successful = 0
+    failed = 0
+
+    for index, category in enumerate(CATEGORIES[:DAILY_PIN_COUNT], start=1):
+
+        logger.info(
+            "Processing Pin %s of %s",
+            index,
+            DAILY_PIN_COUNT
+        )
+
+        try:
+            content = generate_one_pin(client, category)
+
+            successful += 1
+
+            logger.info("Generated: %s", content["title"])
+
+        except Exception:
+            failed += 1
+            logger.exception(
+                "Pin generation failed for category: %s",
+                category
+            )
+
+            continue
+
+    logger.info("================================")
+    logger.info("CRAZY FINDS AI RUN COMPLETED")
+    logger.info("Successful Pins: %s", successful)
+    logger.info("Failed Pins: %s", failed)
+    logger.info("Pinterest publishing: DISABLED")
+    logger.info("Affiliate module: INACTIVE")
+    logger.info("================================")
+
 
 if __name__ == "__main__":
-    print("Generating pin content with Gemini...")
-    content = generate_pin_content()
-    affiliate_url = build_amazon_affiliate_link(content["search_query"])
-    print("Title:", content["title"])
-    print("Affiliate Link:", affiliate_url)
-
-    print("Generating pin image...")
-    img_b64 = generate_pin_image(content["image_prompt"])
-
-    print("Posting to Pinterest...")
-    result = create_pinterest_pin(content, img_b64, affiliate_url)
-    print("Success! Pin ID:", result.get("id"))
+    main()
