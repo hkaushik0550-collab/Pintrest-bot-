@@ -46,9 +46,9 @@ class Settings:
 
             gemini_api_key=os.getenv("GEMINI_API_KEY"),
             text_model=os.getenv(
-                "GEMINI_TEXT_MODEL",
-                "gemini-2.5-flash"
-            ),
+    "GEMINI_TEXT_MODEL",
+    "gemini-3.5-flash-lite"
+),
             image_model=os.getenv(
                 "GEMINI_IMAGE_MODEL",
                 "gemini-3.1-flash-lite-image"
