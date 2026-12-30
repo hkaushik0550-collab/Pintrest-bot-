@@ -1,3 +1,18 @@
-google-genai
-requests
-Pillow
+
+# Google Gemini AI: text and image generation
+google-genai>=1.0.0,<2.0.0
+
+# HTTP requests for permitted research sources
+requests>=2.31.0,<3.0.0
+
+# Image processing and quality validation
+Pillow>=10.0.0,<13.0.0
+
+# Load environment variables during local development
+python-dotenv>=1.0.0,<2.0.0
+
+# RSS feeds for permitted trend research
+feedparser>=6.0.0,<7.0.0
+
+# Automated testing
+pytest>=8.0.0,<10.0.0
